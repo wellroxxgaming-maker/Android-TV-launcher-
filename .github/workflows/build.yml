@@ -1,0 +1,22 @@
+# Put this file in .github/workflows/ of your repo together with VoiceTV.zip at the repo root.
+# It extracts the zip on GitHub and builds the APK automatically on every push.
+name: Build APK from zip
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -oq VoiceTV.zip
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Add google-services.json
+        working-directory: VoiceTV
+        run: echo "${{ secrets.GOOGLE_SERVICES_JSON }}" | base64 -d > app/google-services.json
+      - name: Build
+        working-directory: VoiceTV
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: VoiceTV-apk, path: VoiceTV/app/build/outputs/apk/debug/app-debug.apk }
