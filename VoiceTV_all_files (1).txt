@@ -1,0 +1,438 @@
+
+################ FILE: .github/workflows/build.yml ################
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Add google-services.json
+        run: echo "${{ secrets.GOOGLE_SERVICES_JSON }}" | base64 -d > app/google-services.json
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: VoiceTV-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+
+################ FILE: README.md ################
+1. Firebase console: create project, add Android app with package com.voicetv.ai, download google-services.json.
+2. Firebase console > AI Logic > enable "Gemini Developer API".
+3. base64 -w0 google-services.json  -> GitHub repo Settings > Secrets > Actions > GOOGLE_SERVICES_JSON
+4. Upload these files to the repo, push. Actions > Build APK > download VoiceTV-apk artifact.
+5. Install on TV, allow microphone + overlay permission.
+6. Settings > Accessibility > Voice TV AI > ON. After that the TV speaks the name of each focused app/button; OK opens as usual.
+
+################ FILE: app/build.gradle.kts ################
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("com.google.gms.google-services")
+}
+android {
+    namespace = "com.voicetv.ai"
+    compileSdk = 35
+    defaultConfig {
+        applicationId = "com.voicetv.ai"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation(platform("com.google.firebase:firebase-bom:34.0.0"))
+    implementation("com.google.firebase:firebase-ai")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.9.0")
+}
+
+################ FILE: app/src/main/AndroidManifest.xml ################
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-feature android:name="android.software.leanback" android:required="false"/>
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
+    <application android:label="@string/app_name" android:icon="@android:drawable/ic_btn_speak_now">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".VoiceService" android:exported="false" android:foregroundServiceType="microphone"/>
+        <service android:name=".TalkService" android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/talk_config"/>
+        </service>
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+        </receiver>
+    </application>
+</manifest>
+
+################ FILE: app/src/main/java/com/voicetv/ai/Actions.kt ################
+package com.voicetv.ai
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+
+class Actions(private val ctx: Context) {
+    data class AppInfo(val label: String, val pkg: String)
+    val apps: List<AppInfo> by lazy {
+        val pm = ctx.packageManager
+        val main = Intent(Intent.ACTION_MAIN)
+        val l = pm.queryIntentActivities(Intent(main).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER), 0) +
+                pm.queryIntentActivities(Intent(main).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        l.map { AppInfo(it.loadLabel(pm).toString(), it.activityInfo.packageName) }.distinctBy { it.pkg }
+    }
+    private fun find(name: String) = apps.firstOrNull { it.label.equals(name, true) }
+        ?: apps.firstOrNull { it.label.contains(name, true) || name.contains(it.label, true) }
+
+    fun openApp(name: String): Boolean {
+        val a = find(name) ?: return false
+        val pm = ctx.packageManager
+        val i = pm.getLeanbackLaunchIntentForPackage(a.pkg) ?: pm.getLaunchIntentForPackage(a.pkg) ?: return false
+        ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return true
+    }
+    fun playSearch(app: String, q: String): Boolean {
+        val a = find(app)
+        if (a?.pkg?.contains("youtube") == true) {
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))
+                .setPackage(a.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try { ctx.startActivity(i); return true } catch (_: Exception) {}
+        }
+        // other apps: open the app, then use its own voice search
+        return openApp(app)
+    }
+}
+
+################ FILE: app/src/main/java/com/voicetv/ai/BootReceiver.kt ################
+package com.voicetv.ai
+import android.content.*
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        try { c.startForegroundService(Intent(c, VoiceService::class.java)) } catch (_: Exception) {}
+    }
+}
+
+################ FILE: app/src/main/java/com/voicetv/ai/Brain.kt ################
+package com.voicetv.ai
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.content
+import org.json.JSONObject
+
+data class Cmd(val action: String, val app: String, val query: String, val say: String)
+
+class Brain(appLabels: List<String>) {
+    private val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+        modelName = "gemini-2.5-flash",
+        systemInstruction = content { text("""
+You are a voice assistant on an Android TV, mainly for blind users. User speaks Malayalam, English or Hindi (may be mixed).
+Reply ONLY with one JSON object, no markdown:
+{"action":"open_app|play_search|speak","app":"<exact app name from list or empty>","query":"<search text>","say":"<short reply in the user's language>"}
+Rules:
+- "open_app": user asks to open an app.
+- "play_search": user wants to watch a movie/video/song. If the user did not say which app, use action "speak" and ASK which app (from the list) and which language (Malayalam/English/Hindi) if unknown. When known, use play_search with app and query.
+- "speak": answer questions or ask clarifications. Keep it brief; it is read aloud.
+Installed apps: ${appLabels.joinToString(", ")}
+""".trimIndent()) }
+    )
+    private val chat = model.startChat()
+
+    suspend fun think(userText: String): Cmd {
+        val raw = chat.sendMessage(userText).text.orEmpty()
+        val js = raw.substringAfter("{", "").let { if (it.isEmpty()) "{}" else "{$it" }.substringBeforeLast("}") + "}"
+        return try {
+            val o = JSONObject(js)
+            Cmd(o.optString("action", "speak"), o.optString("app"), o.optString("query"), o.optString("say"))
+        } catch (e: Exception) { Cmd("speak", "", "", raw.take(300)) }
+    }
+}
+
+################ FILE: app/src/main/java/com/voicetv/ai/MainActivity.kt ################
+package com.voicetv.ai
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.Settings
+import android.net.Uri
+import android.widget.TextView
+
+class MainActivity : Activity() {
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        setContentView(TextView(this).apply {
+            text = "Voice TV AI is running.\nസംസാരിക്കൂ - AI കേൾക്കുന്നുണ്ട്."
+            textSize = 28f; setPadding(80, 80, 80, 80)
+        })
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+        } else start()
+    }
+    override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+    }
+    private fun start() {
+        if (!Settings.canDrawOverlays(this)) {
+            // lets the service open apps from background
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        startForegroundService(Intent(this, VoiceService::class.java))
+        val en = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        if (!en.contains(packageName)) startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+}
+
+################ FILE: app/src/main/java/com/voicetv/ai/TalkService.kt ################
+package com.voicetv.ai
+import android.accessibilityservice.AccessibilityService
+import android.speech.tts.TextToSpeech
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Locale
+
+/** Speaks the name of the focused app/button immediately when focus moves. OK opens normally. */
+class TalkService : AccessibilityService(), TextToSpeech.OnInitListener {
+    private lateinit var tts: TextToSpeech
+    private var ready = false
+    private var lastLabel = ""
+    private var lastSpoken = ""
+    private var lastSpokenAt = 0L
+
+    override fun onServiceConnected() { tts = TextToSpeech(this, this) }
+    override fun onInit(s: Int) { ready = s == TextToSpeech.SUCCESS }
+
+    private fun speak(t: String) {
+        if (!ready || t.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (t == lastSpoken && now - lastSpokenAt < 400) return
+        lastSpoken = t; lastSpokenAt = now
+        tts.language = when {
+            t.any { it in '\u0D00'..'\u0D7F' } -> Locale("ml", "IN")
+            t.any { it in '\u0900'..'\u097F' } -> Locale("hi", "IN")
+            else -> Locale.ENGLISH
+        }
+        tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "t")
+    }
+
+    private fun label(n: AccessibilityNodeInfo?, depth: Int = 0): String {
+        if (n == null || depth > 4) return ""
+        n.text?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+        n.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+        for (i in 0 until n.childCount) {
+            val c = label(n.getChild(i), depth + 1)
+            if (c.isNotBlank()) return c
+        }
+        return ""
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent) {
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_SELECTED,
+            AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED -> {
+                var l = label(e.source)
+                if (l.isBlank()) l = e.text.joinToString(" ").trim()
+                if (l.isBlank()) l = e.contentDescription?.toString().orEmpty()
+                if (l.isBlank()) { // look at parents (some apps label the container)
+                    var n = e.source?.parent; var d = 0
+                    while (n != null && l.isBlank() && d < 3) { l = label(n, 3); n = n.parent; d++ }
+                }
+                if (l.isNotBlank()) { lastLabel = l; speak(l) }
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                var l = e.text.joinToString(" ").trim()
+                if (l.isBlank()) l = try {
+                    val ai = packageManager.getApplicationInfo(e.packageName.toString(), 0)
+                    packageManager.getApplicationLabel(ai).toString()
+                } catch (_: Exception) { "" }
+                if (l.isNotBlank()) speak(l)
+            }
+        }
+    }
+
+    override fun onInterrupt() { if (ready) tts.stop() }
+    override fun onDestroy() { if (ready) tts.shutdown(); super.onDestroy() }
+}
+
+################ FILE: app/src/main/java/com/voicetv/ai/VoiceService.kt ################
+package com.voicetv.ai
+import android.app.*
+import android.content.Intent
+import android.os.*
+import android.speech.*
+import android.speech.tts.TextToSpeech
+import kotlinx.coroutines.*
+import java.util.Locale
+
+class VoiceService : Service(), RecognitionListener, TextToSpeech.OnInitListener {
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val h = Handler(Looper.getMainLooper())
+    private lateinit var rec: SpeechRecognizer
+    private lateinit var tts: TextToSpeech
+    private lateinit var actions: Actions
+    private lateinit var brain: Brain
+    private var busy = false
+    private var ttsReady = false
+
+    override fun onBind(i: Intent?) = null
+    override fun onCreate() {
+        super.onCreate()
+        val ch = "voice"
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(ch, "Voice AI", NotificationManager.IMPORTANCE_LOW))
+        startForeground(1, Notification.Builder(this, ch).setContentTitle("Voice TV AI listening")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now).build())
+        actions = Actions(this)
+        brain = Brain(actions.apps.map { it.label })
+        tts = TextToSpeech(this, this)
+        rec = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(this) }
+        listen()
+    }
+    override fun onInit(s: Int) { ttsReady = s == TextToSpeech.SUCCESS }
+
+    private fun listen() {
+        if (busy) return
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ml-IN")
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ml-IN")
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        try { rec.startListening(i) } catch (_: Exception) { h.postDelayed({ listen() }, 1500) }
+    }
+    override fun onResults(r: Bundle?) {
+        val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+        if (t.isNullOrBlank()) { listen(); return }
+        busy = true
+        scope.launch {
+            try {
+                val c = withContext(Dispatchers.IO) { brain.think(t) }
+                var say = c.say
+                when (c.action) {
+                    "open_app" -> if (!actions.openApp(c.app)) say = "ആ ആപ്പ് കണ്ടെത്താനായില്ല"
+                    "play_search" -> if (!actions.playSearch(c.app, c.query)) say = "ആപ്പ് തുറക്കാനായില്ല"
+                }
+                speak(say)
+            } catch (e: Exception) { speak("ഒരു പ്രശ്നമുണ്ടായി, വീണ്ടും പറയൂ") }
+        }
+    }
+    private fun speak(t: String) {
+        if (!ttsReady || t.isBlank()) { busy = false; listen(); return }
+        // pick voice by script
+        tts.language = when {
+            t.any { it in '\u0D00'..'\u0D7F' } -> Locale("ml", "IN")
+            t.any { it in '\u0900'..'\u097F' } -> Locale("hi", "IN")
+            else -> Locale.ENGLISH
+        }
+        tts.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onError(id: String?) { done() }
+            override fun onDone(id: String?) { done() }
+            fun done() = h.post { busy = false; listen() }
+        })
+        tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+    }
+    override fun onError(e: Int) { h.postDelayed({ listen() }, if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 300) }
+    override fun onReadyForSpeech(p: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(v: Float) {}
+    override fun onBufferReceived(b: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onPartialResults(p: Bundle?) {}
+    override fun onEvent(t: Int, p: Bundle?) {}
+    override fun onDestroy() { scope.cancel(); rec.destroy(); tts.shutdown(); super.onDestroy() }
+}
+
+################ FILE: app/src/main/res/values/strings.xml ################
+<resources>
+    <string name="app_name">Voice TV AI</string>
+    <string name="a11y_desc">ഫോക്കസ് ചെയ്യുന്ന ആപ്പിന്റെയും ബട്ടണിന്റെയും പേര് ശബ്ദത്തിൽ പറയുന്നു.</string>
+</resources>
+
+################ FILE: app/src/main/res/xml/talk_config.xml ################
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewFocused|typeViewSelected|typeViewAccessibilityFocused|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackSpoken"
+    android:accessibilityFlags="flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="100"
+    android:description="@string/a11y_desc"/>
+
+################ FILE: build-from-zip.yml ################
+# Put this file in .github/workflows/ of your repo together with VoiceTV.zip at the repo root.
+# It extracts the zip on GitHub and builds the APK automatically on every push.
+name: Build APK from zip
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -oq VoiceTV.zip
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Add google-services.json
+        working-directory: VoiceTV
+        run: echo "${{ secrets.GOOGLE_SERVICES_JSON }}" | base64 -d > app/google-services.json
+      - name: Build
+        working-directory: VoiceTV
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: VoiceTV-apk, path: VoiceTV/app/build/outputs/apk/debug/app-debug.apk }
+
+################ FILE: build.gradle.kts ################
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("com.google.gms.google-services") version "4.4.2" apply false
+}
+
+################ FILE: build.yml ################
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Add google-services.json
+        run: echo "${{ secrets.GOOGLE_SERVICES_JSON }}" | base64 -d > app/google-services.json
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: VoiceTV-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+
+################ FILE: gradle.properties ################
+org.gradle.jvmargs=-Xmx2g
+android.useAndroidX=true
+
+################ FILE: settings.gradle.kts ################
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "VoiceTV"
+include(":app")
